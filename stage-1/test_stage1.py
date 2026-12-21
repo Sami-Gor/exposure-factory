@@ -123,6 +123,59 @@ class Stage1Test(unittest.TestCase):
                                  "feed-token", "retry-key")
         self.assertEqual(status, 409)
 
+    def test_review_regressions(self):
+        self.reset()
+        status, _ = self.request("POST", "/_test/reset", {
+            "teams": [{"team_id": " team", "token": "team2"}],
+            "deployments": [],
+            "feed_token": "feed2", "scanner_token": "scan2", "ops_token": "ops2"
+        })
+        self.assertEqual(status, 422)
+
+        status, _ = self.request("POST", "/deployments/missing/scans",
+                                 {}, "scanner-token", "missing-path")
+        self.assertEqual(status, 404)
+        status, _ = self.request("POST", "/advisories/missing/exploited",
+                                 {}, "feed-token", "missing-advisory")
+        self.assertEqual(status, 404)
+
+        self.request("POST", "/releases",
+                     {"package": "p", "version": "1.0.0", "day": 5},
+                     "feed-token", "raise-day")
+        status, _ = self.request("POST", "/tokens",
+                                 {"role": "team", "team_id": "missing", "token": "new-token", "day": 0},
+                                 "ops-token", "token-day")
+        self.assertEqual(status, 409)
+
+        status, body = self.request("GET", "/exposures?deployment_id=", token="ops-token")
+        self.assertEqual(status, 422)
+        status, body = self.request("GET", "/exposures?after=bad", token="ops-token")
+        self.assertEqual(status, 422)
+        status, body = self.request("GET", "/exposures?limit=0", token="ops-token")
+        self.assertEqual(status, 422)
+
+    def test_plan_concurrency_and_import_immutable(self):
+        self.reset()
+        status, exported = self.request("GET", "/_test/export")
+        self.assertEqual(status, 200)
+        foreign = json.loads(json.dumps(exported))
+        foreign["state"]["teams"][0]["token"] = "forged-team"
+        foreign["integrity"] = "0" * 64
+        before = self.request("GET", "/_test/export")
+        status, _ = self.request("POST", "/_test/import", foreign)
+        self.assertEqual(status, 422)
+        after = self.request("GET", "/_test/export")
+        self.assertEqual(before, after)
+
+        status, first = self.request("POST", "/plans",
+                                     {"day": 7, "slots": 0},
+                                     "ops-token", "plan-key-1")
+        self.assertEqual(status, 201)
+        status, repeat = self.request("POST", "/plans",
+                                      {"day": 7, "slots": 0},
+                                      "ops-token", "plan-key-2")
+        self.assertEqual(status, 409)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

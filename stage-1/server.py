@@ -15,6 +15,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 VERSION_RE = re.compile(r"^(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}$")
+IMPORT_SECRET = b"exposure-stage1-fixed-format-v1"
 
 
 def canonical(obj):
@@ -106,12 +107,10 @@ def reset_state(c, body):
     c.execute("DELETE FROM idempotency")
     c.execute("DELETE FROM token_history")
     c.execute("DELETE FROM meta")
-    import secrets
     meta_set(c, "highest_day", "0")
     meta_set(c, "feed_token", body["feed_token"])
     meta_set(c, "scanner_token", body["scanner_token"])
     meta_set(c, "ops_token", body["ops_token"])
-    meta_set(c, "export_secret", secrets.token_hex(32))
     for t in body["teams"]:
         c.execute("INSERT INTO teams(team_id,token) VALUES(?,?)", (t["team_id"], t["token"]))
     for d in body["deployments"]:
@@ -300,24 +299,36 @@ class Handler(BaseHTTPRequestHandler):
                 if role not in ("team", "ops"):
                     self.error(403, "forbidden")
                     return
-                qs = parse_qs(url.query)
+                qs = parse_qs(url.query, keep_blank_values=True)
                 for k in qs:
                     if k not in ("deployment_id", "limit", "after"):
                         self.error(422, "validation_failed")
                         return
+                if any(len(v) != 1 for v in qs.values()):
+                    self.error(422, "validation_failed")
+                    return
                 did = qs.get("deployment_id", [None])[0]
-                limit = int(qs["limit"][0]) if "limit" in qs else 100
+                if did is not None:
+                    if not isinstance(did, str) or not ID_RE.fullmatch(did):
+                        self.error(422, "validation_failed")
+                        return
+                limit = qs["limit"][0] if "limit" in qs else "100"
+                if not re.fullmatch(r"(?:0|[1-9][0-9]*)", limit):
+                    self.error(422, "validation_failed")
+                    return
+                limit = int(limit)
                 after = qs.get("after", [None])[0]
                 if not is_int(limit) or not 1 <= limit <= 500:
                     self.error(422, "validation_failed")
                     return
-                if did:
+                if did is not None:
                     d = c.execute("SELECT * FROM deployments WHERE deployment_id=?", (did,)).fetchone()
                     if not d or (role == "team" and d["team_id"] != team_id):
                         self.error(404, "not_found")
                         return
                 if after is not None:
-                    if after.count("/") != 1:
+                    parts = after.split("/")
+                    if len(parts) != 2 or not ID_RE.fullmatch(parts[0]) or not ID_RE.fullmatch(parts[1]):
                         self.error(422, "validation_failed")
                         return
                 day = self.highest_day(c)
@@ -400,6 +411,10 @@ class Handler(BaseHTTPRequestHandler):
             if caller is None:
                 return
             role, team_id = caller
+            path_id_error = self.path_id_check(c, path)
+            if path_id_error:
+                self.error(404, "not_found")
+                return
             try:
                 body = self.body()
                 if not isinstance(body, dict):
@@ -420,6 +435,18 @@ class Handler(BaseHTTPRequestHandler):
             self.error(422, "validation_failed")
         finally:
             c.close()
+
+    def path_id_check(self, c, path):
+        parts = path.split("/")
+        if len(parts) == 4 and parts[1] == "advisories" and parts[3] == "exploited":
+            aid = parts[2]
+            if not c.execute("SELECT 1 FROM advisories WHERE advisory_id=?", (aid,)).fetchone():
+                return True
+        if len(parts) == 5 and parts[1] == "deployments" and parts[3] in ("scans", "changes"):
+            did = parts[2]
+            if not c.execute("SELECT 1 FROM deployments WHERE deployment_id=?", (did,)).fetchone():
+                return True
+        return False
 
     def allowed_roles(self, path):
         if path == "/releases" or path.startswith("/advisories"):
@@ -444,7 +471,7 @@ class Handler(BaseHTTPRequestHandler):
         for t in teams:
             if not exact_keys(t, {"team_id", "token"}):
                 return False
-            if not isinstance(t["team_id"], str) or not t["team_id"] or not isinstance(t["token"], str) or not t["token"]:
+            if not isinstance(t["team_id"], str) or not ID_RE.fullmatch(t["team_id"]) or not isinstance(t["token"], str) or not t["token"]:
                 return False
             if t["team_id"] in team_ids or t["token"] in tokens:
                 return False
@@ -658,11 +685,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.refusal(c, caller_scope, key, path, body, 422, "validation_failed")
             if not isinstance(body["token"], str) or not body["token"]:
                 return self.refusal(c, caller_scope, key, path, body, 422, "validation_failed")
+            if body["day"] < self.highest_day(c):
+                return self.refusal(c, caller_scope, key, path, body, 409, "stale_time")
             if role == "team":
                 if not isinstance(team_id, str) or not c.execute("SELECT 1 FROM teams WHERE team_id=?", (team_id,)).fetchone():
                     return self.refusal(c, caller_scope, key, path, body, 404, "not_found")
-            if body["day"] < self.highest_day(c):
-                return self.refusal(c, caller_scope, key, path, body, 409, "stale_time")
             if c.execute("SELECT 1 FROM token_history WHERE token=?", (body["token"],)).fetchone():
                 return self.refusal(c, caller_scope, key, path, body, 409, "token_taken")
             c.execute("BEGIN")
@@ -687,17 +714,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.refusal(c, caller_scope, key, path, body, 422, "validation_failed")
             if body["day"] < self.highest_day(c):
                 return self.refusal(c, caller_scope, key, path, body, 409, "stale_time")
-            if c.execute("SELECT 1 FROM plans WHERE day=?", (body["day"],)).fetchone():
-                return self.refusal(c, caller_scope, key, path, body, 409, "already_planned")
-            upgrades = self.make_plan(c, body["day"], body["slots"])
-            c.execute("BEGIN")
-            c.execute("INSERT INTO plans(day,slots,upgrades) VALUES(?,?,?)",
-                      (body["day"], body["slots"], canonical(upgrades)))
-            meta_set(c, "highest_day", str(max(self.highest_day(c), body["day"])))
-            obj = {"plan": {"day": body["day"], "slots": body["slots"], "upgrades": upgrades}}
-            self.save_response(c, caller_scope, key, path, body, 201, obj)
-            c.commit()
-            self.send_json(201, obj)
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                if c.execute("SELECT 1 FROM plans WHERE day=?", (body["day"],)).fetchone():
+                    c.rollback()
+                    return self.refusal(c, caller_scope, key, path, body, 409, "already_planned")
+                upgrades = self.make_plan(c, body["day"], body["slots"])
+                c.execute("INSERT INTO plans(day,slots,upgrades) VALUES(?,?,?)",
+                          (body["day"], body["slots"], canonical(upgrades)))
+                meta_set(c, "highest_day", str(max(self.highest_day(c), body["day"])))
+                obj = {"plan": {"day": body["day"], "slots": body["slots"], "upgrades": upgrades}}
+                self.save_response(c, caller_scope, key, path, body, 201, obj)
+                c.commit()
+                self.send_json(201, obj)
+            except sqlite3.OperationalError:
+                c.rollback()
+                self.error(409, "already_planned")
             return
 
         self.error(404, "not_found")
@@ -783,7 +815,6 @@ class Handler(BaseHTTPRequestHandler):
         return result
 
     def export_state(self, c):
-        secret = meta_get(c, "export_secret")
         state = {
             "meta": {r["key"]: r["value"] for r in c.execute("SELECT * FROM meta")},
             "teams": [dict(r) for r in c.execute("SELECT * FROM teams")],
@@ -798,7 +829,7 @@ class Handler(BaseHTTPRequestHandler):
             "token_history": [dict(r) for r in c.execute("SELECT * FROM token_history")],
         }
         raw = canonical(state)
-        integrity = hmac.new(secret.encode(), raw.encode(), hashlib.sha256).hexdigest()
+        integrity = hmac.new(IMPORT_SECRET, raw.encode(), hashlib.sha256).hexdigest()
         return {"format": "exposure-stage1", "version": 1, "state": state,
                 "integrity": integrity}
 
@@ -808,14 +839,42 @@ class Handler(BaseHTTPRequestHandler):
         if doc["format"] != "exposure-stage1" or doc["version"] != 1:
             return False
         state = doc["state"]
-        if not isinstance(state, dict) or "meta" not in state:
+        state_keys = {"meta","teams","deployments","releases","advisories","scans","changes",
+                      "exposures","plans","idempotency","token_history"}
+        if not isinstance(state, dict) or set(state) != state_keys:
             return False
-        meta_map = state["meta"]
-        if not isinstance(meta_map, dict) or "export_secret" not in meta_map:
+        if not isinstance(state["meta"], dict):
             return False
-        secret = meta_map["export_secret"]
+        for key in ("teams","deployments","releases","advisories","scans","changes",
+                    "exposures","plans","idempotency","token_history"):
+            if not isinstance(state[key], list):
+                return False
+        meta = state["meta"]
+        if set(meta) != {"highest_day","feed_token","scanner_token","ops_token"}:
+            return False
+        if not is_int(int(meta["highest_day"])) or int(meta["highest_day"]) < 0:
+            return False
+        team_ids = set()
+        team_tokens = set()
+        for r in state["teams"]:
+            if set(r) != {"team_id","token"} or not isinstance(r["team_id"], str) or not ID_RE.fullmatch(r["team_id"]):
+                return False
+            if not isinstance(r["token"], str) or not r["token"] or r["token"] in team_tokens:
+                return False
+            team_ids.add(r["team_id"])
+            team_tokens.add(r["token"])
+        for r in state["deployments"]:
+            if set(r) != {"deployment_id","team_id","criticality","windows","packages","last_scan_day"}:
+                return False
+            if not isinstance(r["deployment_id"], str) or not ID_RE.fullmatch(r["deployment_id"]):
+                return False
+            if r["team_id"] not in team_ids:
+                return False
+        tokens = team_tokens | {meta["feed_token"], meta["scanner_token"], meta["ops_token"]}
+        if len(tokens) != len(team_tokens) + 3:
+            return False
         raw = canonical(doc["state"])
-        if not hmac.compare_digest(doc["integrity"], hmac.new(secret.encode(), raw.encode(), hashlib.sha256).hexdigest()):
+        if not hmac.compare_digest(doc["integrity"], hmac.new(IMPORT_SECRET, raw.encode(), hashlib.sha256).hexdigest()):
             return False
         tables = ("exposures", "plans", "changes", "scans", "advisories", "releases",
                   "deployments", "teams", "idempotency", "token_history", "meta")

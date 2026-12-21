@@ -309,6 +309,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_json(self, status, obj=None):
         raw = b"" if obj is None else json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode()
+        self.send_raw_json(status, raw)
+
+    def send_raw_json(self, status, raw):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -368,13 +371,14 @@ class Handler(BaseHTTPRequestHandler):
             if r["path"] != path or r["body"] != body_text:
                 self.error(409, "idempotency_key_reuse")
                 return None, True
-            self.send_json(r["status"], json.loads(r["response"]))
+            self.send_raw_json(r["status"], r["response"].encode())
             return None, True
         return key, False
 
     def save_response(self, c, caller_scope, key, path, body, status, obj):
         c.execute("INSERT INTO idempotency(caller,key,path,body,status,response) VALUES(?,?,?,?,?,?)",
-                  (caller_scope, key, path, canonical(body), status, canonical(obj)))
+                  (caller_scope, key, path, canonical(body), status,
+                   json.dumps(obj, separators=(",", ":"), ensure_ascii=False)))
 
     def refusal(self, c, caller_scope, key, path, body, status, code):
         if key is not None:

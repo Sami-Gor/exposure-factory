@@ -38,7 +38,7 @@ class Stage1Test(unittest.TestCase):
         cls.tmp.cleanup()
 
     @classmethod
-    def request(cls, method, path, body=None, token=None, key=None):
+    def request_raw(cls, method, path, body=None, token=None, key=None):
         data = None if body is None else json.dumps(body).encode()
         headers = {}
         if token is not None:
@@ -48,11 +48,14 @@ class Stage1Test(unittest.TestCase):
         req = urllib.request.Request(cls.base + path, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=3) as r:
-                raw = r.read()
-                return r.status, json.loads(raw) if raw else None
+                return r.status, r.read()
         except urllib.error.HTTPError as e:
-            raw = e.read()
-            return e.code, json.loads(raw) if raw else None
+            return e.code, e.read()
+
+    @classmethod
+    def request(cls, method, path, body=None, token=None, key=None):
+        status, raw = cls.request_raw(method, path, body, token, key)
+        return status, json.loads(raw) if raw else None
 
     @classmethod
     def reset(cls):
@@ -110,13 +113,13 @@ class Stage1Test(unittest.TestCase):
 
     def test_idempotency_and_stale(self):
         self.reset()
-        status, first = self.request("POST", "/releases",
-                                     {"package": "retrypkg", "version": "1.0.0", "day": 5},
-                                     "feed-token", "retry-key")
+        status, first = self.request_raw("POST", "/releases",
+                                         {"package": "retrypkg", "version": "1.0.0", "day": 5},
+                                         "feed-token", "retry-key")
         self.assertEqual(status, 201)
-        status, repeat = self.request("POST", "/releases",
-                                      {"package": "retrypkg", "version": "1.0.0", "day": 5},
-                                      "feed-token", "retry-key")
+        status, repeat = self.request_raw("POST", "/releases",
+                                          {"package": "retrypkg", "version": "1.0.0", "day": 5},
+                                          "feed-token", "retry-key")
         self.assertEqual(status, 201)
         self.assertEqual(first, repeat)
         status, _ = self.request("POST", "/releases",
@@ -232,7 +235,7 @@ class Stage1Test(unittest.TestCase):
         )
         stage1_base = "http://127.0.0.1:%d" % stage1_port
 
-        def request_stage1(method, path, body=None, token=None, key=None):
+        def request_stage1_raw(method, path, body=None, token=None, key=None):
             data = None if body is None else json.dumps(body).encode()
             headers = {}
             if token is not None:
@@ -242,11 +245,13 @@ class Stage1Test(unittest.TestCase):
             req = urllib.request.Request(stage1_base + path, data=data, method=method, headers=headers)
             try:
                 with urllib.request.urlopen(req, timeout=3) as response:
-                    raw = response.read()
-                    return response.status, json.loads(raw) if raw else None
+                    return response.status, response.read()
             except urllib.error.HTTPError as error:
-                raw = error.read()
-                return error.code, json.loads(raw) if raw else None
+                return error.code, error.read()
+
+        def request_stage1(method, path, body=None, token=None, key=None):
+            status, raw = request_stage1_raw(method, path, body, token, key)
+            return status, json.loads(raw) if raw else None
 
         try:
             for _ in range(100):
@@ -262,6 +267,10 @@ class Stage1Test(unittest.TestCase):
             })
             release = {"package": "libz", "version": "1.0.0", "day": 1}
             status, original_response = request_stage1(
+                "POST", "/releases", release, "feed-token", "legacy-release-key",
+            )
+            self.assertEqual(status, 201)
+            status, original_replay = request_stage1_raw(
                 "POST", "/releases", release, "feed-token", "legacy-release-key",
             )
             self.assertEqual(status, 201)
@@ -287,6 +296,11 @@ class Stage1Test(unittest.TestCase):
         )
         self.assertEqual(status, 201)
         self.assertEqual(replayed_response, original_response)
+        status, replayed_raw = self.request_raw(
+            "POST", "/releases", release, "feed-token", "legacy-release-key",
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(replayed_raw, original_replay)
         status, summary = self.request("GET", "/summary", token="ops-token")
         self.assertEqual(status, 200)
         self.assertEqual(summary["day"], 3)

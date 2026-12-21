@@ -26,6 +26,8 @@ F3. A plan is an output and does not change deployed packages. The scanner, repr
 F4. Team deployment changes require effective-day semantics: maintain change history and derive the latest accepted change not after a requested day, while preserving the reset baseline before the first change. ([Effective changes: `stage-1.md:202-209`](/Users/m1/.jam/cfg/artifacts/9992e82e1b2b9389258788309124300a5dd0c2a404293cbca9ca3b0338485ad5/stage-1.md:202-209))
 F5. R1: The attached spec bytes settle the caller scheme as `Authorization: Bearer <token>`; it is no longer an implementation assumption.
 F6. R2: State transfer needs both format authenticity/integrity validation and two observable fixtures: a genuine export/import round trip and a valid-looking foreign document that is rejected with unchanged state.
+F5-MGR. Manager ruling: the scheme is not present in the spec source. Clients shall send the token as a Bearer credential in the Authorization header. This is the manager-selected service contract, not text specified by the source.
+F5-R1. The exact caller scheme name is `Bearer`; the credential is the token text. The source is the `Authorization` line at `stage-1.md:110`, which is distinct from the spec's masked display in some transports.
 
 ## Decisions
 
@@ -38,10 +40,14 @@ D6 — Recommended: Keep `fix_by`, package/range snapshots, open status, opened 
 D7 — Recommended: Use the starting policy in §14 as the deterministic plan baseline, and allow any implementation that can prove lower or equal quarter loss on tests; plan upgrades must remain one per deployment/package and close an open exposure. ([Starting policy](/Users/m1/.jam/cfg/artifacts/9992e82e1b2b9389258788309124300a5dd0c2a404293cbca9ca3b0338485ad5/stage-1.md:301-314))
 D8-R1 — Settled: The exact Authorization header is `Authorization: Bearer <token>`. This is established by the attached spec bytes and must be asserted literally in authentication/precedence tests; missing or malformed scheme or token is `401 unauthenticated`. The earlier D8 assumed text is superseded and is not a retained decision. ([Caller contract: `stage-1.md:107-111`](/Users/m1/.jam/cfg/artifacts/9992e82e1b2b9389258788309124300a5dd0c2a404293cbca9ca3b0338485ad5/stage-1.md:107-111))
 D8 — Dropped; superseded by D8-R1. The old assumption is not retained.
+D8-R1-b — Settled for R1 cycle 2: scheme name `Bearer`; header consists of the literal field name `Authorization`, a colon, one space, `Bearer`, one space, and the token. The source is the attached `stage-1.md:110` bytes.
+D8-MGR — Directed contract: clients shall send the token as a Bearer credential in the Authorization header. This is the manager-selected service contract; the spec source does not specify the scheme. D8-R1-b and earlier D8-R1 wording are to be read only as implementation assertions of this directed contract, not as spec facts.
 
 ## Units
 
 U1 — Implement schemas and the shared HTTP gate.
+-R1 cycle 2: Authentication tests shall pass only for scheme name `Bearer` plus exactly one space before the token; test wrong scheme, wrong casing, missing scheme, extra separator, missing token, unknown token, and known-but-forbidden token.
+-R1 manager clarification: U1 shall assert the directed contract that clients send the token as a Bearer credential in the Authorization header. Test wrong credential form, wrong scheme, missing credential, extra separator, missing token, unknown token, and known-but-forbidden token.
 -R1 revision: The implementation and precedence matrix shall use exact `Bearer <token>` authentication, not a generic or alternative scheme.
 - What changes: Add strict JSON parsing, unknown-field and type validation, exact status/error envelope helpers, name/id/version/range validators, caller authentication/authorization, path-id checks, idempotency lookup, stale-day precedence, and one transaction boundary for mutations.
 - What proves it: A precedence matrix supplies first failures for malformed/extra body fields, unknown/unauthorized paths, stale day versus reuse, refusals, and state errors. Authentication tests cover missing header, wrong scheme/casing, missing token, unknown token, and known-but-forbidden token. Repeated requests return the original status/body without mutation.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+import socket
 import subprocess
 import tempfile
 import time
@@ -179,6 +180,121 @@ class Stage1Test(unittest.TestCase):
                                     "feed-token","heron-yank")
         self.assertEqual(status,200)
         self.assertEqual(body["yank"]["version"],"2.0.0")
+
+    def test_version_number_grammar(self):
+        from server import valid_version
+
+        self.assertFalse(valid_version("wren", "1.2.3-01"))
+        self.assertFalse(valid_version("heron", "1.2rc01"))
+        self.assertFalse(valid_version("heron", "1.2.post000000001"))
+        self.assertTrue(valid_version("wren", "1.2.3-0"))
+        self.assertTrue(valid_version("heron", "1.2rc0"))
+
+    def test_changes_return_and_persist_effective_settings(self):
+        self.reset()
+        status, response = self.request(
+            "POST", "/deployments/d1/changes",
+            {"day": 2, "criticality": 5, "windows": [1, 4]},
+            "ops-token", "change-effective",
+        )
+        self.assertEqual(status, 200)
+        expected = {"criticality": 5, "windows": [1, 4]}
+        self.assertEqual({k: response["deployment"][k] for k in expected}, expected)
+        status, response = self.request("GET", "/deployments/d1", token="ops-token")
+        self.assertEqual(status, 200)
+        self.assertEqual({k: response["deployment"][k] for k in expected}, expected)
+
+    def test_invalid_body_precedes_reused_idempotency_key(self):
+        self.reset()
+        status, _ = self.request(
+            "POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 1},
+            "feed-token", "body-before-key",
+        )
+        self.assertEqual(status, 201)
+        status, response = self.request(
+            "POST", "/releases", {"package": "libz", "version": "bad", "day": 1},
+            "feed-token", "body-before-key",
+        )
+        self.assertEqual(status, 422)
+        self.assertEqual(response["error"]["code"], "validation_failed")
+
+    def test_stage1_export_import_preserves_state_and_response_replay(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            stage1_port = sock.getsockname()[1]
+        stage1_db = os.path.join(self.tmp.name, "stage1.sqlite3")
+        stage1_env = os.environ.copy()
+        stage1_env.update(PORT=str(stage1_port), DB_PATH=stage1_db)
+        stage1_server = os.path.join(os.path.dirname(__file__), "..", "stage-1", "server.py")
+        proc = subprocess.Popen(
+            ["python3", stage1_server], env=stage1_env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        stage1_base = "http://127.0.0.1:%d" % stage1_port
+
+        def request_stage1(method, path, body=None, token=None, key=None):
+            data = None if body is None else json.dumps(body).encode()
+            headers = {}
+            if token is not None:
+                headers["Authorization"] = "Bearer " + token
+            if key is not None:
+                headers["Idempotency-Key"] = key
+            req = urllib.request.Request(stage1_base + path, data=data, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=3) as response:
+                    raw = response.read()
+                    return response.status, json.loads(raw) if raw else None
+            except urllib.error.HTTPError as error:
+                raw = error.read()
+                return error.code, json.loads(raw) if raw else None
+
+        try:
+            for _ in range(100):
+                try:
+                    request_stage1("GET", "/health")
+                    break
+                except Exception:
+                    time.sleep(0.05)
+            request_stage1("POST", "/_test/reset", {
+                "teams": [{"team_id": "t1", "token": "team-token"}],
+                "deployments": [{"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 3]}],
+                "feed_token": "feed-token", "scanner_token": "scanner-token", "ops_token": "ops-token",
+            })
+            release = {"package": "libz", "version": "1.0.0", "day": 1}
+            status, original_response = request_stage1(
+                "POST", "/releases", release, "feed-token", "legacy-release-key",
+            )
+            self.assertEqual(status, 201)
+            request_stage1("POST", "/advisories", {
+                "advisory_id": "A1", "package": "libz",
+                "ranges": [{"introduced": "1.0.0", "fixed": None}],
+                "severity": 75, "likelihood": 100, "day": 2,
+            }, "feed-token", "legacy-advisory-key")
+            request_stage1("POST", "/deployments/d1/scans", {
+                "day": 3, "packages": [{"package": "libz", "version": "1.0.0"}],
+            }, "scanner-token", "legacy-scan-key")
+            status, exported = request_stage1("GET", "/_test/export")
+            self.assertEqual(status, 200)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+        self.reset()
+        status, _ = self.request("POST", "/_test/import", exported)
+        self.assertEqual(status, 204)
+        status, replayed_response = self.request(
+            "POST", "/releases", release, "feed-token", "legacy-release-key",
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(replayed_response, original_response)
+        status, summary = self.request("GET", "/summary", token="ops-token")
+        self.assertEqual(status, 200)
+        self.assertEqual(summary["day"], 3)
+        status, deployment = self.request("GET", "/deployments/d1", token="team-token")
+        self.assertEqual(status, 200)
+        self.assertEqual(deployment["deployment"]["packages"], [
+            {"ecosystem": "plain", "package": "libz", "version": "1.0.0"},
+        ])
 
     def test_freeze_and_dashboard(self):
         self.reset()

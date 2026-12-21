@@ -54,6 +54,10 @@ def parse_wren(v):
     if not all(number_ok(n) for n in nums):
         raise ValueError
     pre = m.group(4)
+    if pre:
+        for identifier in pre.split("."):
+            if identifier.isdigit() and not number_ok(identifier):
+                raise ValueError
     return tuple(int(x) for x in nums), tuple(pre.split(".")) if pre else None
 
 
@@ -71,13 +75,16 @@ def parse_heron(v):
     suffix = m.group(7)
     kind, suffix_number = None, 0
     if suffix:
+        suffix_digits = re.search(r"[0-9]+$", suffix).group()
+        if not number_ok(suffix_digits):
+            raise ValueError
         if suffix.startswith(".dev"):
             kind, suffix_number = "dev", int(suffix[4:])
         elif suffix.startswith(".post"):
             kind, suffix_number = "post", int(suffix[5:])
         else:
             kind = suffix[0:2] if suffix.startswith("rc") else suffix[0]
-            suffix_number = int(re.search(r"[0-9]+$", suffix).group())
+            suffix_number = int(suffix_digits)
     return epoch, release, kind, suffix_number
 
 
@@ -379,12 +386,11 @@ class Handler(BaseHTTPRequestHandler):
     def effective_change(self, c, did, day):
         d = c.execute("SELECT * FROM deployments WHERE deployment_id=?", (did,)).fetchone()
         criticality, windows = d["criticality"], json.loads(d["windows"])
-        for r in c.execute("SELECT * FROM changes WHERE deployment_id=? AND day<=? ORDER BY day DESC", (did, day)):
+        for r in c.execute("SELECT * FROM changes WHERE deployment_id=? AND day<=? ORDER BY day", (did, day)):
             if r["criticality"] is not None:
                 criticality = r["criticality"]
             if r["windows"] is not None:
                 windows = json.loads(r["windows"])
-            break
         return criticality, windows
 
     def reconcile_exposures(self, c, day):
@@ -652,6 +658,9 @@ document.querySelector('[data-testid="exposures-ecosystem"]').addEventListener("
             if not isinstance(body, dict):
                 self.error(422, "validation_failed")
                 return
+            if not self.valid_mutation_body(path, body):
+                self.error(422, "validation_failed")
+                return
             caller_scope = role if role != "team" else "team:" + team_id
             key, repeated = self.key_check(c, caller_scope, path, body)
             if repeated:
@@ -692,6 +701,115 @@ document.querySelector('[data-testid="exposures-ecosystem"]').addEventListener("
                 return False
             dep_ids.add(d["deployment_id"])
         return True
+
+    def valid_mutation_body(self, path, body):
+        if path in ("/releases", "/yanks"):
+            if set(body) not in ({"package", "version", "day"},
+                                 {"ecosystem", "package", "version", "day"}):
+                return False
+            ecosystem = body.get("ecosystem", "plain")
+            return (ecosystem in ECOSYSTEMS and isinstance(body["package"], str)
+                    and NAME_RE.fullmatch(body["package"]) is not None
+                    and isinstance(body["version"], str) and valid_version(ecosystem, body["version"])
+                    and is_int(body["day"]) and body["day"] >= 0)
+        if path == "/advisories":
+            if set(body) not in (
+                {"advisory_id", "package", "ranges", "severity", "likelihood", "day"},
+                {"ecosystem", "advisory_id", "package", "ranges", "severity", "likelihood", "day"},
+            ):
+                return False
+            ecosystem = body.get("ecosystem", "plain")
+            if (ecosystem not in ECOSYSTEMS or not isinstance(body["advisory_id"], str)
+                    or not ID_RE.fullmatch(body["advisory_id"]) or not isinstance(body["package"], str)
+                    or not NAME_RE.fullmatch(body["package"]) or not isinstance(body["ranges"], list)
+                    or not 1 <= len(body["ranges"]) <= 10):
+                return False
+            for item in body["ranges"]:
+                if not exact_keys(item, {"introduced", "fixed"}):
+                    return False
+                introduced, fixed = item["introduced"], item["fixed"]
+                if introduced is not None and (
+                    not isinstance(introduced, str) or not valid_version(ecosystem, introduced)
+                ):
+                    return False
+                if fixed is not None and (
+                    not isinstance(fixed, str) or not valid_version(ecosystem, fixed)
+                ):
+                    return False
+                if introduced is not None and fixed is not None and cmp_version(
+                    ecosystem, introduced, fixed
+                ) >= 0:
+                    return False
+            return (is_int(body["severity"]) and 0 <= body["severity"] <= 100
+                    and is_int(body["likelihood"]) and 0 <= body["likelihood"] <= 1000
+                    and is_int(body["day"]) and body["day"] >= 0)
+        if path.endswith("/exploited") and path.startswith("/advisories/"):
+            return exact_keys(body, {"day"}) and is_int(body["day"]) and body["day"] >= 0
+        if path.startswith("/deployments/") and path.endswith("/scans"):
+            if not exact_keys(body, {"day", "packages"}) or not is_int(body["day"]) or body["day"] < 0 or not isinstance(body["packages"], list):
+                return False
+            seen = set()
+            for package in body["packages"]:
+                if not isinstance(package, dict) or set(package) not in (
+                    {"package", "version"}, {"ecosystem", "package", "version"}
+                ):
+                    return False
+                ecosystem = package.get("ecosystem", "plain")
+                if (ecosystem not in ECOSYSTEMS or not isinstance(package["package"], str)
+                        or not NAME_RE.fullmatch(package["package"]) or not isinstance(package["version"], str)
+                        or not valid_version(ecosystem, package["version"])):
+                    return False
+                identity = ecosystem, package["package"]
+                if identity in seen:
+                    return False
+                seen.add(identity)
+            return True
+        if path.startswith("/deployments/") and path.endswith("/changes"):
+            if not isinstance(body, dict) or set(body) not in (
+                {"day", "criticality"}, {"day", "windows"}, {"day", "criticality", "windows"}
+            ) or not is_int(body["day"]) or body["day"] < 0:
+                return False
+            if "criticality" in body and (
+                not is_int(body["criticality"]) or not 1 <= body["criticality"] <= 5
+            ):
+                return False
+            if "windows" in body:
+                windows = body["windows"]
+                if (not isinstance(windows, list) or not windows
+                        or any(not is_int(value) or not 0 <= value <= 6 for value in windows)
+                        or len(set(windows)) != len(windows)):
+                    return False
+            return True
+        if path == "/tokens":
+            valid_shape = (
+                exact_keys(body, {"role", "team_id", "token", "day"})
+                or exact_keys(body, {"role", "token", "day"})
+                or exact_keys(body, {"feed", "token", "day"})
+                or exact_keys(body, {"scanner", "token", "day"})
+                or exact_keys(body, {"team_id", "token", "day"})
+            )
+            role = body.get("role")
+            if "feed" in body:
+                role = "feed"
+            if "scanner" in body:
+                role = "scanner"
+            if "team_id" in body and "role" not in body:
+                role = "team"
+            return (valid_shape and role in ("feed", "scanner", "team")
+                    and isinstance(body.get("token"), str) and bool(body["token"])
+                    and is_int(body.get("day")) and body["day"] >= 0
+                    and (role != "team" or (isinstance(body.get("team_id"), str)
+                                            and ID_RE.fullmatch(body["team_id"]) is not None)))
+        if path == "/freezes":
+            return (exact_keys(body, {"deployment_id", "from", "until", "day"})
+                    and isinstance(body["deployment_id"], str) and ID_RE.fullmatch(body["deployment_id"]) is not None
+                    and is_int(body["from"]) and is_int(body["until"]) and is_int(body["day"])
+                    and body["day"] >= 0 and body["from"] >= body["day"]
+                    and body["until"] >= body["from"])
+        if path == "/plans":
+            return (exact_keys(body, {"day", "slots"}) and is_int(body["day"]) and body["day"] >= 0
+                    and is_int(body["slots"]) and 0 <= body["slots"] <= 1000)
+        return False
 
     def allowed_roles(self, path):
         if path == "/releases" or path == "/yanks" or path.startswith("/advisories"):
@@ -1002,9 +1120,12 @@ document.querySelector('[data-testid="exposures-ecosystem"]').addEventListener("
                 "ranges":json.loads(a["ranges"]),"severity":a["severity"],"likelihood":a["likelihood"],
                 "published_day":a["published_day"],"exploited_day":a["exploited_day"]}
 
-    def deployment(self, c, d):
-        return {"deployment_id":d["deployment_id"],"team_id":d["team_id"],"criticality":d["criticality"],
-                "windows":json.loads(d["windows"]), "packages":json.loads(d["packages"]),
+    def deployment(self, c, d, day=None):
+        if day is None:
+            day = self.highest_day(c)
+        criticality, windows = self.effective_change(c, d["deployment_id"], day)
+        return {"deployment_id":d["deployment_id"],"team_id":d["team_id"],"criticality":criticality,
+                "windows":windows, "packages":json.loads(d["packages"]),
                 "last_scan_day":d["last_scan_day"]}
 
     def exposure(self, c, e, a, day):
@@ -1012,6 +1133,71 @@ document.querySelector('[data-testid="exposures-ecosystem"]').addEventListener("
                 "ecosystem":e["ecosystem"],"package":e["package"],"version":e["version"],
                 "opened_day":e["opened_day"],"fix_by":e["fix_by"],
                 "exploited":a["exploited_day"] is not None,"overdue":day>e["fix_by"]}
+
+    def import_stage1(self, c, doc):
+        state = doc["state"]
+        expected = {"meta", "teams", "deployments", "releases", "advisories", "scans",
+                    "changes", "exposures", "plans", "idempotency", "token_history"}
+        if not isinstance(state, dict) or set(state) != expected:
+            return False
+        if not isinstance(state["meta"], dict) or not all(
+            isinstance(state[name], list) for name in expected - {"meta"}
+        ):
+            return False
+        raw = canonical(state)
+        expected_integrity = hmac.new(STAGE1_SECRET, raw.encode(), hashlib.sha256).hexdigest()
+        if not isinstance(doc["integrity"], str) or not hmac.compare_digest(
+            doc["integrity"], expected_integrity
+        ):
+            return False
+
+        c.execute("BEGIN")
+        for table in ("exposures", "freezes", "plans", "changes", "scans", "advisories",
+                      "releases", "deployments", "teams", "idempotency", "token_history", "meta"):
+            c.execute("DELETE FROM " + table)
+        for key, value in state["meta"].items():
+            c.execute("INSERT INTO meta(key,value) VALUES(?,?)", (key, value))
+        for row in state["teams"]:
+            c.execute("INSERT INTO teams(team_id,token) VALUES(?,?)",
+                      (row["team_id"], row["token"]))
+        for row in state["deployments"]:
+            packages = json.loads(row["packages"])
+            packages = [{"ecosystem": "plain", **package} for package in packages]
+            c.execute("INSERT INTO deployments VALUES(?,?,?,?,?,?)",
+                      (row["deployment_id"], row["team_id"], row["criticality"], row["windows"],
+                       canonical(packages), row["last_scan_day"]))
+        for row in state["releases"]:
+            c.execute("INSERT INTO releases VALUES(?,?,?,?,0)",
+                      ("plain", row["package"], row["version"], row["day"]))
+        for row in state["advisories"]:
+            c.execute("INSERT INTO advisories VALUES(?,?,?,?,?,?,?,?)",
+                      (row["advisory_id"], "plain", row["package"], row["ranges"],
+                       row["severity"], row["likelihood"], row["published_day"],
+                       row["exploited_day"]))
+        for row in state["scans"]:
+            packages = json.loads(row["packages"])
+            packages = [{"ecosystem": "plain", **package} for package in packages]
+            c.execute("INSERT INTO scans VALUES(?,?,?)",
+                      (row["deployment_id"], row["day"], canonical(packages)))
+        for row in state["changes"]:
+            c.execute("INSERT INTO changes VALUES(?,?,?,?)",
+                      (row["deployment_id"], row["day"], row["criticality"], row["windows"]))
+        for row in state["exposures"]:
+            c.execute("INSERT INTO exposures VALUES(?,?,?,?,?,?,?)",
+                      (row["deployment_id"], row["advisory_id"], "plain", row["package"],
+                       row["version"], row["opened_day"], row["fix_by"]))
+        for row in state["plans"]:
+            upgrades = json.loads(row["upgrades"])
+            upgrades = [{"ecosystem": "plain", **upgrade} for upgrade in upgrades]
+            c.execute("INSERT INTO plans VALUES(?,?,?)",
+                      (row["day"], row["slots"], canonical(upgrades)))
+        for row in state["idempotency"]:
+            c.execute("INSERT INTO idempotency VALUES(?,?,?,?,?,?)",
+                      (row["caller"], row["key"], row["path"], row["body"], row["status"],
+                       row["response"]))
+        for row in state["token_history"]:
+            c.execute("INSERT INTO token_history VALUES(?)", (row["token"],))
+        return True
 
     def export_state(self, c):
         state={
@@ -1084,44 +1270,3 @@ if __name__=="__main__":
     server=ThreadingHTTPServer(("0.0.0.0",PORT),Handler)
     server.daemon_threads=True
     server.serve_forever()
-
-    def import_stage1(self,c,doc):
-        state=doc["state"]
-        if not isinstance(state,dict) or set(state)!={"meta","teams","deployments","releases","advisories","scans","changes","exposures","plans","idempotency","token_history"}:
-            return False
-        raw=canonical(state)
-        if not hmac.compare_digest(doc["integrity"],hmac.new(STAGE1_SECRET,raw.encode(),hashlib.sha256).hexdigest()):
-            return False
-        c.execute("BEGIN")
-        for table in ("exposures","freezes","plans","changes","scans","advisories","releases","deployments","teams","idempotency","token_history","meta"):
-            c.execute("DELETE FROM "+table)
-        meta=state["meta"]
-        for key,value in meta.items():
-            c.execute("INSERT INTO meta(key,value) VALUES(?,?)",(key,value))
-        for r in state["teams"]:
-            c.execute("INSERT INTO teams(team_id,token) VALUES(?,?)",(r["team_id"],r["token"]))
-        for r in state["deployments"]:
-            packages=json.loads(r["packages"])
-            packages=[{"ecosystem":"plain","package":p["package"],"version":p["version"]} for p in packages]
-            c.execute("INSERT INTO deployments VALUES(?,?,?,?,?,?)",(r["deployment_id"],r["team_id"],r["criticality"],r["windows"],canonical(packages),r["last_scan_day"]))
-        for r in state["releases"]:
-            c.execute("INSERT INTO releases VALUES(?,?,?,?,0)",("plain",r["package"],r["version"],r["day"]))
-        for r in state["advisories"]:
-            c.execute("INSERT INTO advisories VALUES(?,?,?,?,?,?,?,?)",(r["advisory_id"],"plain",r["package"],r["ranges"],r["severity"],r["likelihood"],r["published_day"],r["exploited_day"]))
-        for r in state["scans"]:
-            packages=json.loads(r["packages"])
-            packages=[{"ecosystem":"plain","package":p["package"],"version":p["version"]} for p in packages]
-            c.execute("INSERT INTO scans VALUES(?,?,?)",(r["deployment_id"],r["day"],canonical(packages)))
-        for r in state["changes"]:
-            c.execute("INSERT INTO changes VALUES(?,?,?,?)",(r["deployment_id"],r["day"],r["criticality"],r["windows"]))
-        for r in state["exposures"]:
-            c.execute("INSERT INTO exposures VALUES(?,?,?,?,?,?,?)",(r["deployment_id"],r["advisory_id"],"plain",r["package"],r["version"],r["opened_day"],r["fix_by"]))
-        for r in state["plans"]:
-            upgrades=json.loads(r["upgrades"])
-            upgrades=[{"deployment_id":u["deployment_id"],"ecosystem":"plain","package":u["package"],"version":u["version"]} for u in upgrades]
-            c.execute("INSERT INTO plans VALUES(?,?,?)",(r["day"],r["slots"],canonical(upgrades)))
-        for r in state["idempotency"]:
-            c.execute("INSERT INTO idempotency VALUES(?,?,?,?,?,?)",(r["caller"],r["key"],r["path"],r["body"],r["status"],r["response"]))
-        for r in state["token_history"]:
-            c.execute("INSERT INTO token_history VALUES(?)",(r["token"],))
-        return True

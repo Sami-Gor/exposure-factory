@@ -1269,8 +1269,12 @@ document.querySelector('[data-testid="exposures-ecosystem"]').addEventListener("
         return True
 
 
+class ExposureHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
 if __name__=="__main__":
     init_db()
-    server=ThreadingHTTPServer(("0.0.0.0",PORT),Handler)
+    server=ExposureHTTPServer(("0.0.0.0",PORT),Handler)
     server.daemon_threads=True
     server.serve_forever()
